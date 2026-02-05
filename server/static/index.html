@@ -1,0 +1,231 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Got anger? Start talking shit!</title>
+    <style>
+      body {
+        font-family: system-ui, -apple-system, BlinkMacSystemFont;
+        max-width: 900px;
+        margin: 24px auto;
+        padding: 12px;
+      }
+      .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+      input { padding: 8px; }
+      button { padding: 8px 12px; cursor: pointer; }
+      pre { background: #111; color: #eee; padding: 12px; overflow: auto; }
+      audio { width: 260px; }
+    </style>
+  </head>
+
+  <body>
+    <h1>Got anger? Start talking shit!</h1>
+    <h2>Support maximum 12 retards in the room</h2>
+
+    <div class="row">
+      <input id="name" placeholder="name" />
+      <input id="room" placeholder="roomId" />
+      <button id="join">Join</button>
+      <button id="speaker">Request Speaker</button>
+      <button id="leaveSpeaker">Leave Speaker</button>
+    </div>
+
+    <div class="row">
+      <button id="voteA">Vote A</button>
+      <button id="voteB">Vote B</button>
+    </div>
+
+    <h3>Audio</h3>
+    <div class="row">
+      <div>
+        <div>Local</div>
+        <audio id="local" autoplay muted controls></audio>
+      </div>
+      <div>
+        <div>Remote</div>
+        <audio id="remote" autoplay controls></audio>
+      </div>
+    </div>
+
+    <h3>State</h3>
+    <pre id="state"></pre>
+
+    <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+    <script>
+      const socket = io();
+
+      let state = null;
+      let pc = null;
+      let localStream = null;
+
+      const stateEl = document.getElementById("state");
+      const localAudio = document.getElementById("local");
+      const remoteAudio = document.getElementById("remote");
+
+      const pcConfig = {
+        iceServers: [{ urls: ["stun:stun.l.google.com:19302"] }]
+      };
+
+      function myId() {
+        return socket.id;
+      }
+
+      function isSpeaker() {
+        if (!state || !myId()) return false;
+        return state.speaker.A === myId() || state.speaker.B === myId();
+      }
+
+      function otherSpeakerId() {
+        if (!state || !myId()) return null;
+        const { A, B } = state.speaker;
+        if (A === myId()) return B;
+        if (B === myId()) return A;
+        return null;
+      }
+
+      function render() {
+        stateEl.textContent = JSON.stringify(state, null, 2);
+      }
+
+      async function ensurePC() {
+        if (pc) return pc;
+
+        console.log("[rtc] create RTCPeerConnection");
+        pc = new RTCPeerConnection(pcConfig);
+
+        pc.onicecandidate = (e) => {
+          if (e.candidate && otherSpeakerId()) {
+            console.log("[rtc] send candidate");
+            socket.emit("rtc:signal", {
+              to: otherSpeakerId(),
+              data: e.candidate
+            });
+          }
+        };
+
+        pc.ontrack = (e) => {
+          console.log("[rtc] got remote track");
+          remoteAudio.srcObject = e.streams[0];
+          remoteAudio.play().catch(() => {});
+        };
+
+        if (!localStream) {
+          console.log("[rtc] request microphone");
+          localStream = await navigator.mediaDevices.getUserMedia({
+            audio: true,
+            video: false
+          });
+          localAudio.srcObject = localStream;
+        }
+
+        localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
+        return pc;
+      }
+
+      async function maybeStartCall() {
+        if (!isSpeaker()) return;
+
+        const other = otherSpeakerId();
+        if (!other) return;
+
+        await ensurePC();
+
+        const iOffer = myId() < other;
+        if (!iOffer) return;
+
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+
+        console.log("[rtc] sending offer to", other);
+        socket.emit("rtc:signal", {
+          to: other,
+          data: pc.localDescription
+        });
+      }
+
+      async function cleanup() {
+        console.log("[rtc] cleanup");
+
+        if (pc) pc.close();
+        pc = null;
+
+        if (localStream) {
+          localStream.getTracks().forEach((t) => t.stop());
+        }
+        localStream = null;
+
+        localAudio.srcObject = null;
+        remoteAudio.srcObject = null;
+      }
+
+      socket.on("room:state", async (s) => {
+        const wasSpeaker = isSpeaker();
+        state = s;
+        render();
+
+        const nowSpeaker = isSpeaker();
+        if (wasSpeaker && !nowSpeaker) {
+          await cleanup();
+        }
+
+        await maybeStartCall();
+      });
+
+      socket.on("room:error", (e) => {
+        alert(e.message || "room error");
+      });
+
+      socket.on("rtc:signal", async (msg) => {
+        console.log(
+          "[rtc] got signal",
+          msg.data?.type || (msg.data?.candidate ? "candidate" : "unknown"),
+          "from",
+          msg.from
+        );
+
+        await ensurePC();
+
+        if (msg.data?.type === "offer") {
+          await pc.setRemoteDescription(msg.data);
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          socket.emit("rtc:signal", {
+            to: msg.from,
+            data: pc.localDescription
+          });
+        } else if (msg.data?.type === "answer") {
+          await pc.setRemoteDescription(msg.data);
+        } else if (msg.data?.candidate) {
+          await pc.addIceCandidate(msg.data);
+        }
+      });
+
+      document.getElementById("join").onclick = () => {
+        const name = document.getElementById("name").value.trim();
+        const roomId = document.getElementById("room").value.trim();
+        if (!name || !roomId) {
+          alert("name + roomId required");
+          return;
+        }
+        socket.emit("room:join", { name, roomId });
+      };
+
+      document.getElementById("speaker").onclick = () => {
+        socket.emit("speaker:request");
+      };
+
+      document.getElementById("leaveSpeaker").onclick = async () => {
+        socket.emit("speaker:leave");
+        await cleanup();
+      };
+
+      document.getElementById("voteA").onclick = () => {
+        socket.emit("vote:cast", { vote: "A" });
+      };
+
+      document.getElementById("voteB").onclick = () => {
+        socket.emit("vote:cast", { vote: "B" });
+      };
+    </script>
+  </body>
+</html>
